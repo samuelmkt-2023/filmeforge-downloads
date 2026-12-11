@@ -108,6 +108,9 @@ jobs:
           echo "portas abertas pelo aplicativo:"; echo "$PORTAS"
           sleep 8
           screencapture -x prova/tela-${{ matrix.os }}.png || true
+          # na 1ª vez o Mac confere o navegador antes de abrir a janela: espera e fotografa de novo
+          sleep 40
+          screencapture -x prova/tela-depois-${{ matrix.os }}.png || true
           pgrep -fl "FilmeForge" | head -5 > prova/processos-${{ matrix.os }}.txt || true
           echo "$PORTAS" > prova/portas-${{ matrix.os }}.txt
           test "$VIVO" = "1"
