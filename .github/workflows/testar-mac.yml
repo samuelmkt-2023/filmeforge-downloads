@@ -1,0 +1,133 @@
+# Testa o instalador do Mac JÁ PUBLICADO, num Mac da nuvem, do jeito que o cliente recebe:
+# lê o link no site, baixa o .dmg, confere o sha256, monta, copia para Aplicativos, abre e confere a 1ª tela.
+# Só roda à mão (Actions › testar-mac › Run workflow). Não publica nada. Aqui não há código do programa: só o teste.
+name: testar-mac
+
+on:
+  workflow_dispatch:
+    inputs:
+      versao:
+        description: "Versão publicada (ex.: 1.1.0)"
+        required: true
+      site:
+        description: "Endereço do site"
+        required: false
+        default: "https://filmeforge.pages.dev"
+
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      VERSAO: ${{ inputs.versao }}
+      SITE: ${{ inputs.site }}
+    steps:
+      - name: O Mac da nuvem
+        run: |
+          sw_vers
+          echo "processador: $(uname -m)"
+
+      - name: O link do Mac no site é o da versão
+        run: |
+          curl -fsSL "$SITE/assets/versao.json" -o versao.json
+          python3 - <<'EOF'
+          import json, os
+          d = json.load(open("versao.json", encoding="utf-8"))
+          v = os.environ["VERSAO"]
+          url = (d.get("mac") or {}).get("url") or ""
+          print("site: versão", d.get("versao"), "| link do Mac:", url, "| tamanho:", (d.get("mac") or {}).get("tamanho"))
+          assert d.get("versao") == v, "o site mostra outra versão"
+          assert url.endswith(f"/v{v}/FilmeForge-{v}.dmg"), "o link do Mac no site não é o desta versão"
+          open(os.environ["GITHUB_ENV"], "a").write(f"DMG_URL={url}\nDMG_TAMANHO={(d.get('mac') or {}).get('tamanho') or 0}\n")
+          EOF
+
+      - name: Baixar como o cliente baixa e conferir o sha256
+        run: |
+          curl -fL --retry 3 -o "FilmeForge-$VERSAO.dmg" "$DMG_URL"
+          curl -fL --retry 3 -o "FilmeForge-$VERSAO.dmg.sha256" "$DMG_URL.sha256"
+          ls -l "FilmeForge-$VERSAO.dmg"
+          REAL=$(stat -f %z "FilmeForge-$VERSAO.dmg")
+          echo "tamanho baixado: $REAL | tamanho que o site mostra: $DMG_TAMANHO"
+          test "$REAL" = "$DMG_TAMANHO"
+          ESPERADO=$(awk '{print $1}' "FilmeForge-$VERSAO.dmg.sha256")
+          OBTIDO=$(shasum -a 256 "FilmeForge-$VERSAO.dmg" | awk '{print $1}')
+          echo "sha256 esperado: $ESPERADO"
+          echo "sha256 obtido:   $OBTIDO"
+          test "$ESPERADO" = "$OBTIDO"
+
+      - name: Montar o .dmg e copiar para Aplicativos
+        run: |
+          hdiutil attach -nobrowse -readonly -mountpoint /Volumes/FilmeForgeTeste "FilmeForge-$VERSAO.dmg"
+          ls -la /Volumes/FilmeForgeTeste
+          APP=$(find /Volumes/FilmeForgeTeste -maxdepth 1 -name "*.app" | head -1)
+          test -n "$APP"
+          cp -R "$APP" /Applications/
+          hdiutil detach /Volumes/FilmeForgeTeste
+          ls -d /Applications/FilmeForge.app
+          du -sh /Applications/FilmeForge.app
+
+      - name: Que aplicativo é (processador, assinatura, aviso do Mac)
+        run: |
+          APP=/Applications/FilmeForge.app
+          /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist" || true
+          EXE="$APP/Contents/MacOS/$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$APP/Contents/Info.plist")"
+          file "$EXE"
+          echo "processadores aceitos: $(lipo -archs "$EXE" 2>/dev/null || echo '?')"
+          echo "--- assinatura"
+          codesign -dv "$APP" 2>&1 | head -8 || true
+          echo "--- o que o Mac diz ao abrir um aplicativo baixado (Gatekeeper)"
+          spctl --assess --type execute -vv "$APP" 2>&1 || echo "(o Mac vai mostrar o aviso de 'desenvolvedor não identificado' na 1ª vez)"
+
+      - name: Abrir com dois cliques (como o cliente) e fotografar a tela
+        run: |
+          mkdir -p prova
+          xattr -dr com.apple.quarantine /Applications/FilmeForge.app 2>/dev/null || true
+          open /Applications/FilmeForge.app
+          VIVO=0
+          for i in $(seq 1 40); do
+            sleep 3
+            PIDS=$(pgrep -f "/Applications/FilmeForge.app/Contents/MacOS" | paste -sd, - || true)
+            PORTAS=""
+            if [ -n "$PIDS" ]; then
+              VIVO=1
+              PORTAS=$(lsof -nP -a -p "$PIDS" -iTCP -sTCP:LISTEN 2>/dev/null | grep LISTEN || true)
+            fi
+            if [ -n "$PORTAS" ]; then break; fi
+          done
+          echo "processo vivo: $VIVO"
+          echo "portas abertas pelo aplicativo:"; echo "$PORTAS"
+          sleep 8
+          screencapture -x prova/tela-${{ matrix.os }}.png || true
+          pgrep -fl "FilmeForge" | head -5 > prova/processos-${{ matrix.os }}.txt || true
+          echo "$PORTAS" > prova/portas-${{ matrix.os }}.txt
+          test "$VIVO" = "1"
+          test -n "$PORTAS"
+          PORTA=$(echo "$PORTAS" | sed -E 's/.*:([0-9]+) \(LISTEN\).*/\1/' | head -1)
+          echo "porta: $PORTA"
+          curl -fsS "http://127.0.0.1:$PORTA/" -o prova/pagina-${{ matrix.os }}.html
+          grep -c "FilmeForge" prova/pagina-${{ matrix.os }}.html
+          echo "--- sem login: o programa pede para entrar e o resto fica trancado"
+          curl -fsS "http://127.0.0.1:$PORTA/api/licenca" | python3 -c "import json,sys; d=json.load(sys.stdin); print('pede para entrar:', d.get('precisa_entrar'), '| licenca ligada:', d.get('ligada')); assert d.get('precisa_entrar') and d.get('ligada')"
+          COD=$(curl -s -o /dev/null -w "%{http_code}" "http://127.0.0.1:$PORTA/api/filmes")
+          echo "lista de filmes sem login: $COD (esperado 403)"
+          test "$COD" = "403"
+          pkill -f "/Applications/FilmeForge.app/Contents/MacOS" || true
+
+      - name: Guardar as provas
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: prova-mac-${{ matrix.os }}
+          path: prova/
+          if-no-files-found: ignore
+          retention-days: 14
